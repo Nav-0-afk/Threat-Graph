@@ -12,6 +12,7 @@ import numpy as np
 import os
 import sys
 import time
+import zlib
 
 # Ensure local scientific modules in src/ are accessible
 SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "src"))
@@ -231,6 +232,100 @@ ASSET_RECOMMENDATIONS = {
     }
 }
 
+def compute_noisy_or_t0_p1(
+    num_parents: int,
+    p_comp: float,
+    p_spon_root: float = 0.02,
+    p_spon_child: float = 0.005,
+):
+    """Computes P(Node_T0 = 1 | Parents_T0) across 2^num_parents binary assignments."""
+    if num_parents == 0:
+        return [p_spon_root]
+    cols = 1 << num_parents
+    p1_vals = []
+    for i in range(cols):
+        prod = 1.0
+        for k in range(num_parents):
+            if (i >> (num_parents - 1 - k)) & 1:
+                prod *= (1.0 - p_comp)
+        p1_vals.append(1.0 - (1.0 - p_spon_child) * prod)
+    return p1_vals
+
+
+def compute_noisy_or_t1_p1(
+    num_parents: int,
+    p_comp: float,
+    p_spon_root: float = 0.02,
+    p_spon_child: float = 0.005,
+    p_persist: float = 0.95,
+):
+    """Computes P(Node_T1 = 1 | Node_T0, Parents_T1) across 2^(1 + num_parents) assignments."""
+    num_ev = 1 + num_parents
+    cols = 1 << num_ev
+    p_spon = p_spon_child if num_parents > 0 else p_spon_root
+    p1_vals = []
+    for i in range(cols):
+        self_t0 = (i >> (num_ev - 1)) & 1
+        if self_t0 == 1:
+            p1_vals.append(p_persist)
+        else:
+            prod = 1.0
+            for k in range(num_parents):
+                if (i >> (num_parents - 1 - k)) & 1:
+                    prod *= (1.0 - p_comp)
+            p1_vals.append(1.0 - (1.0 - p_spon) * prod)
+    return p1_vals
+
+
+def _synthesize_2tbn_from_scores(nodes, edges, exploitability_map: dict, delta_t: float):
+    """Synthesizes a 2-Time-Slice Dynamic Bayesian Network using continuous TTC hazard rates
+    from `ttc_cpt_engine` and Noisy-OR conditional probability tables.
+    """
+    G_tmp = nx.DiGraph()
+    G_tmp.add_nodes_from(nodes)
+    G_tmp.add_edges_from(edges)
+
+    edges_2tbn = [(f"{u}_{t}", f"{v}_{t}") for t in ('T0', 'T1') for u, v in edges]
+    edges_2tbn.extend((f"{n}_T0", f"{n}_T1") for n in nodes)
+
+    model = DiscreteBayesianNetwork(edges_2tbn)
+    model.add_nodes_from([f"{n}_T0" for n in nodes])
+    model.add_nodes_from([f"{n}_T1" for n in nodes])
+
+    for node in nodes:
+        parents_base = list(G_tmp.predecessors(node))
+        num_p = len(parents_base)
+        score = exploitability_map.get(node, 2.80)
+        lam = compute_hazard_rate(score, tau_ref=3600.0)
+        p_comp = compute_transition_probability(lam, delta_t)
+
+        # Time Slice 0 CPT
+        p1_t0 = compute_noisy_or_t0_p1(num_p, p_comp)
+        p0_t0 = [1.0 - x for x in p1_t0]
+        if num_p == 0:
+            cpd_t0 = TabularCPD(f"{node}_T0", 2, [p0_t0, p1_t0])
+        else:
+            cpd_t0 = TabularCPD(
+                f"{node}_T0", 2, [p0_t0, p1_t0],
+                evidence=[f"{p}_T0" for p in parents_base],
+                evidence_card=[2] * num_p,
+            )
+
+        # Time Slice 1 CPT
+        p1_t1 = compute_noisy_or_t1_p1(num_p, p_comp)
+        p0_t1 = [1.0 - x for x in p1_t1]
+        ev_t1 = [f"{node}_T0"] + [f"{p}_T1" for p in parents_base]
+        cpd_t1 = TabularCPD(
+            f"{node}_T1", 2, [p0_t1, p1_t1],
+            evidence=ev_t1,
+            evidence_card=[2] * len(ev_t1),
+        )
+        model.add_cpds(cpd_t0, cpd_t1)
+
+    model.check_model()
+    return model, VariableElimination(model)
+
+
 @st.cache_resource
 def build_continuous_corporate_2tbn(delta_t: float = 300.0):
     """Initializes the 9-node corporate enterprise 2-Time-Slice Dynamic Bayesian Network
@@ -239,79 +334,14 @@ def build_continuous_corporate_2tbn(delta_t: float = 300.0):
         P(Compromise | Attempted, delta_t) = 1.0 - exp(-lambda * delta_t)
     Multi-parent combinations are modeled strictly via Noisy-OR to eliminate artificial probability inflation.
     """
-    edges_2tbn = []
-    # Intra-slice causal dependencies
-    for t in ['T0', 'T1']:
-        for u, v in CORPORATE_EDGES:
-            edges_2tbn.append((f"{u}_{t}", f"{v}_{t}"))
-            
-    # Inter-slice temporal state persistence
-    for n in CORPORATE_NODES:
-        edges_2tbn.append((f"{n}_T0", f"{n}_T1"))
-        
-    model = DiscreteBayesianNetwork(edges_2tbn)
-    model.add_nodes_from([f"{n}_T0" for n in CORPORATE_NODES])
-    model.add_nodes_from([f"{n}_T1" for n in CORPORATE_NODES])
-    
-    # --- Time Slice 0 CPTs ---
-    for node in CORPORATE_NODES:
-        parents_base = [p for p, c in CORPORATE_EDGES if c == node]
-        parents_t0 = [f"{p}_T0" for p in parents_base]
-        num_p = len(parents_t0)
-        score = ASSET_METADATA[node].get('exploitability', 2.80)
-        lam = compute_hazard_rate(score, tau_ref=3600.0)
-        p_comp = compute_transition_probability(lam, delta_t)
-        p_spon = 0.005 if num_p > 0 else 0.02
-        
-        if num_p == 0:
-            cpd = TabularCPD(f"{node}_T0", 2, [[1.0 - p_spon], [p_spon]])
-        else:
-            cols = 1 << num_p
-            p1_vals = []
-            for i in range(cols):
-                bits = [(i >> (num_p - 1 - k)) & 1 for k in range(num_p)]
-                prod = 1.0
-                for b in bits:
-                    if b == 1:
-                        prod *= (1.0 - p_comp)
-                p1_vals.append(1.0 - (1.0 - p_spon) * prod)
-            p0_vals = [1.0 - x for x in p1_vals]
-            cpd = TabularCPD(f"{node}_T0", 2, [p0_vals, p1_vals], evidence=parents_t0, evidence_card=[2] * num_p)
-        model.add_cpds(cpd)
-        
-    # --- Time Slice 1 CPTs (Temporal Transitions) ---
-    for node in CORPORATE_NODES:
-        parents_base = [p for p, c in CORPORATE_EDGES if c == node]
-        parents_t1 = [f"{p}_T1" for p in parents_base]
-        evidence_t1 = [f"{node}_T0"] + parents_t1
-        num_ev = len(evidence_t1)
-        cols = 1 << num_ev
-        score = ASSET_METADATA[node].get('exploitability', 2.80)
-        lam = compute_hazard_rate(score, tau_ref=3600.0)
-        p_comp = compute_transition_probability(lam, delta_t)
-        p_spon = 0.005 if parents_t1 else 0.02
-        
-        p1_vals = []
-        for i in range(cols):
-            bits = [(i >> (num_ev - 1 - k)) & 1 for k in range(num_ev)]
-            self_t0 = bits[0]
-            parent_states = bits[1:]
-            
-            if self_t0 == 1:
-                p1_vals.append(0.95)  # Physical adversary persistence
-            else:
-                prod = 1.0
-                for b in parent_states:
-                    if b == 1:
-                        prod *= (1.0 - p_comp)
-                p1_vals.append(1.0 - (1.0 - p_spon) * prod)
-                
-        p0_vals = [1.0 - x for x in p1_vals]
-        cpd = TabularCPD(f"{node}_T1", 2, [p0_vals, p1_vals], evidence=evidence_t1, evidence_card=[2] * num_ev)
-        model.add_cpds(cpd)
-        
-    model.check_model()
-    return model, VariableElimination(model)
+    exploit_map = {n: ASSET_METADATA[n].get('exploitability', 2.80) for n in CORPORATE_NODES}
+    return _synthesize_2tbn_from_scores(CORPORATE_NODES, CORPORATE_EDGES, exploit_map, delta_t)
+
+
+@st.cache_resource
+def build_custom_exact_2tbn(nodes_tuple: tuple, edges_tuple: tuple, exploitability_tuple: tuple, delta_t: float = 300.0):
+    """Builds and caches the custom Exact Variable Elimination 2TBN for a given dwell horizon delta_t."""
+    return _synthesize_2tbn_from_scores(nodes_tuple, edges_tuple, dict(exploitability_tuple), delta_t)
 
 # --- Initialize Session State for Custom Dynamic Network Builder (Tab 2) ---
 if 'custom_nodes' not in st.session_state:
@@ -763,7 +793,7 @@ with tab2:
         else:
             n_lower = node.lower()
             if any(k in n_lower for k in ['waf', 'phish', 'mail', 'ingress', 'external']):
-                e = 3.9
+                e = 3.89
                 cve = 'CVE-2021-44228 (Perimeter Ingress RCE)'
                 desc = 'Public Ingress Gateway'
             elif any(k in n_lower for k in ['web', 'portal', 'dmz']):
@@ -783,14 +813,15 @@ with tab2:
                 cve = 'CVE-2024-10979 (Hardened DB Isolation)'
                 desc = 'Core Crown Jewels Store'
             else:
-                h_val = abs(hash(node)) % 17
+                h_val = zlib.crc32(node.encode("utf-8")) % 17
                 e = round(1.8 + h_val * 0.1, 1)
                 cve = f'CVE-2023-{1000 + h_val * 137} (Discovered Zero-Day Vulnerability)'
                 desc = 'Custom Network Node'
         
-        # Hazard rate lambda = (exploitability / 10.0) / tau_ref * 2.5
-        lam = (e / 10.0) / 3600.0 * 2.5
-        return cve, e, desc, lam
+        # Unified continuous hazard rate from src/ttc_cpt_engine.py: min(e, 3.89) / (3.89 * 3600)
+        e_bounded = min(float(e), 3.89)
+        lam = compute_hazard_rate(e_bounded, tau_ref=3600.0)
+        return cve, e_bounded, desc, lam
 
     def fast_factored_bk_inference(nodes, edges, evidence_t0, delta_t=300.0, p_persist=0.95, p_spon=0.005):
         """Computes rapid factored Boyen-Koller dynamic inference for any Directed Acyclic Graph (DAG).
@@ -809,7 +840,7 @@ with tab2:
         p_comp_dict = {}
         for n in ordered:
             _, _, _, lam_n = get_node_vulnerability(n)
-            p_comp_dict[n] = 1.0 - np.exp(-lam_n * delta_t)
+            p_comp_dict[n] = compute_transition_probability(lam_n, delta_t)
         
         # 1. Forward Prior Propagation at T0
         t0_probs = {}
@@ -842,7 +873,7 @@ with tab2:
         for n in ordered:
             preds = list(G.predecessors(n))
             if not preds:
-                p_from_parents = p_spon
+                p_from_parents = 0.02
             else:
                 prod = 1.0
                 for p in preds:
@@ -853,6 +884,62 @@ with tab2:
             t1_probs[n] = float(p_t0 * p_persist + (1.0 - p_t0) * p_from_parents)
             
         return t1_probs
+
+    def build_node_cpt_dataframes(
+        node: str,
+        parents_base: list,
+        p_comp: float,
+        p_spon_root: float = 0.02,
+        p_spon_child: float = 0.005,
+        p_persist: float = 0.95,
+    ):
+        """Builds clean DataFrames representing T0 and T1 Noisy-OR CPTs for a node."""
+        num_p = len(parents_base)
+        if num_p > 4:
+            # Compact Noisy-OR view parameterized by number of active parents
+            t0_rows = []
+            t1_rows = []
+            for k in range(num_p + 1):
+                p1_0 = 1.0 - (1.0 - p_spon_child) * ((1.0 - p_comp) ** k)
+                t0_rows.append({
+                    f"Active Parents_T0 (k of {num_p})": k,
+                    f"P({node}_T0 = 0)": round(1.0 - p1_0, 4),
+                    f"P({node}_T0 = 1)": round(p1_0, 4),
+                })
+                t1_rows.append({
+                    f"{node}_T0": 0,
+                    f"Active Parents_T1 (k of {num_p})": k,
+                    f"P({node}_T1 = 0)": round(1.0 - p1_0, 4),
+                    f"P({node}_T1 = 1)": round(p1_0, 4),
+                })
+            t1_rows.append({
+                f"{node}_T0": 1,
+                f"Active Parents_T1 (k of {num_p})": f"Any (0..{num_p})",
+                f"P({node}_T1 = 0)": round(1.0 - p_persist, 4),
+                f"P({node}_T1 = 1)": round(p_persist, 4),
+            })
+            return pd.DataFrame(t0_rows), pd.DataFrame(t1_rows), True
+
+        p1_t0 = compute_noisy_or_t0_p1(num_p, p_comp, p_spon_root, p_spon_child)
+        t0_rows = []
+        for i, p1_val in enumerate(p1_t0):
+            row = {f"{parents_base[k]}_T0": (i >> (num_p - 1 - k)) & 1 for k in range(num_p)}
+            row[f"P({node}_T0 = 0)"] = round(1.0 - p1_val, 4)
+            row[f"P({node}_T0 = 1)"] = round(p1_val, 4)
+            t0_rows.append(row)
+
+        p1_t1 = compute_noisy_or_t1_p1(num_p, p_comp, p_spon_root, p_spon_child, p_persist)
+        num_ev = 1 + num_p
+        t1_rows = []
+        for i, p1_val in enumerate(p1_t1):
+            row = {f"{node}_T0": (i >> (num_ev - 1)) & 1}
+            for k in range(num_p):
+                row[f"{parents_base[k]}_T1"] = (i >> (num_p - 1 - k)) & 1
+            row[f"P({node}_T1 = 0)"] = round(1.0 - p1_val, 4)
+            row[f"P({node}_T1 = 1)"] = round(p1_val, 4)
+            t1_rows.append(row)
+
+        return pd.DataFrame(t0_rows), pd.DataFrame(t1_rows), False
 
     def load_apt_template():
         record_history()
@@ -1447,83 +1534,15 @@ with tab2:
                         if len(st.session_state.custom_nodes) > 12:
                             st.warning("⚠️ Compiling >12 nodes with Exact Variable Elimination creates >24 unrolled variables and may experience RAM saturation.")
                         try:
-                            edges_2tbn = []
-                            for t in ['T0', 'T1']:
-                                for u, v in st.session_state.custom_edges:
-                                    edges_2tbn.append((f"{u}_{t}", f"{v}_{t}"))
-                            for n in st.session_state.custom_nodes:
-                                edges_2tbn.append((f"{n}_T0", f"{n}_T1"))
-                                
-                            custom_2tbn = DiscreteBayesianNetwork(edges_2tbn)
-                            custom_2tbn.add_nodes_from([f"{n}_T0" for n in st.session_state.custom_nodes])
-                            custom_2tbn.add_nodes_from([f"{n}_T1" for n in st.session_state.custom_nodes])
-                            
-                            # Continuous hazard parameters synthesized per asset using individual CVSS exploitability
-                            # Synthesize T0 CPTs using continuous Noisy-OR
-                            for node in st.session_state.custom_nodes:
-                                _, _, _, lam_node = get_node_vulnerability(node)
-                                p_comp_custom = compute_transition_probability(lam_node, delta_t=300.0)
-                                parents_base = list(G_base.predecessors(node))
-                                parents_t0 = [f"{p}_T0" for p in parents_base]
-                                num_p = len(parents_t0)
-                                p_spon = 0.005 if num_p > 0 else 0.02
-                                
-                                if num_p == 0:
-                                    cpd_t0 = TabularCPD(variable=f"{node}_T0", variable_card=2, values=[[1.0 - p_spon], [p_spon]])
-                                else:
-                                    cols = 1 << num_p
-                                    p1_vals = []
-                                    for i in range(cols):
-                                        bits = [(i >> (num_p - 1 - k)) & 1 for k in range(num_p)]
-                                        prod = 1.0
-                                        for b in bits:
-                                            if b == 1:
-                                                prod *= (1.0 - p_comp_custom)
-                                        p1_vals.append(1.0 - (1.0 - p_spon) * prod)
-                                    p0_arr = [1.0 - x for x in p1_vals]
-                                    cpd_t0 = TabularCPD(
-                                        variable=f"{node}_T0", variable_card=2,
-                                        values=[p0_arr, p1_vals],
-                                        evidence=parents_t0, evidence_card=[2] * num_p
-                                    )
-                                custom_2tbn.add_cpds(cpd_t0)
-                                
-                            # Synthesize T1 CPTs using continuous Noisy-OR
-                            for node in st.session_state.custom_nodes:
-                                _, _, _, lam_node = get_node_vulnerability(node)
-                                p_comp_custom = compute_transition_probability(lam_node, delta_t=300.0)
-                                parents_base = list(G_base.predecessors(node))
-                                parents_t1 = [f"{p}_T1" for p in parents_base]
-                                evidence_t1 = [f"{node}_T0"] + parents_t1
-                                num_ev = len(evidence_t1)
-                                cols = 1 << num_ev
-                                p_spon = 0.005 if parents_t1 else 0.02
-                                
-                                p1_vals = []
-                                for i in range(cols):
-                                    bits = [(i >> (num_ev - 1 - k)) & 1 for k in range(num_ev)]
-                                    self_t0 = bits[0]
-                                    parent_states = bits[1:]
-                                    
-                                    if self_t0 == 1:
-                                        p1_vals.append(0.95)  # Physical adversary persistence
-                                    else:
-                                        prod = 1.0
-                                        for b in parent_states:
-                                            if b == 1:
-                                                prod *= (1.0 - p_comp_custom)
-                                        p1_vals.append(1.0 - (1.0 - p_spon) * prod)
-                                            
-                                p0_arr = [1.0 - x for x in p1_vals]
-                                cpd_t1 = TabularCPD(
-                                    variable=f"{node}_T1", variable_card=2,
-                                    values=[p0_arr, p1_vals],
-                                    evidence=evidence_t1, evidence_card=[2] * num_ev
-                                )
-                                custom_2tbn.add_cpds(cpd_t1)
-                                
-                            custom_2tbn.check_model()
-                            st.session_state.custom_2tbn_inference = VariableElimination(custom_2tbn)
+                            dt_init = float(st.session_state.get("custom_delta_t_slider", 300.0))
+                            exploit_tuple = tuple((n, get_node_vulnerability(n)[1]) for n in st.session_state.custom_nodes)
+                            custom_2tbn, custom_ve = build_custom_exact_2tbn(
+                                tuple(st.session_state.custom_nodes),
+                                tuple(st.session_state.custom_edges),
+                                exploit_tuple,
+                                dt_init,
+                            )
+                            st.session_state.custom_2tbn_inference = custom_ve
                             st.session_state.custom_2tbn_model = custom_2tbn
                             st.session_state.custom_engine_type = "exact"
                             st.session_state.custom_compiled = True
@@ -1605,25 +1624,42 @@ with tab2:
                         
             st.button("🔄 Clear All T0 Alerts", on_click=clear_custom_alerts, use_container_width=True)
 
+        engine_label = "Exact Variable Elimination" if st.session_state.get('custom_engine_type') == 'exact' else "Fast Factored Boyen-Koller Engine"
+        sorted_results = [(n, 0.0) for n in st.session_state.custom_nodes]
+
         with inf_col2:
             st.markdown("#### 🔮 Forecasted Breach Risk at Time 1 ($T_1$)")
             try:
-                start_inf = time.perf_counter()
-                is_exact = (st.session_state.get('custom_engine_type') == 'exact' and 'custom_2tbn_inference' in st.session_state)
+                is_exact = (
+                    st.session_state.get('custom_engine_type') == 'exact'
+                    and ('custom_2tbn_inference' in st.session_state or st.session_state.get('custom_compiled'))
+                )
                 
                 if is_exact:
+                    exploit_tuple = tuple((n, get_node_vulnerability(n)[1]) for n in st.session_state.custom_nodes)
+                    custom_2tbn_dt, custom_ve_dt = build_custom_exact_2tbn(
+                        tuple(st.session_state.custom_nodes),
+                        tuple(st.session_state.custom_edges),
+                        exploit_tuple,
+                        float(delta_t_custom),
+                    )
+                    st.session_state.custom_2tbn_model = custom_2tbn_dt
+                    st.session_state.custom_2tbn_inference = custom_ve_dt
+
+                    start_inf = time.perf_counter()
                     t1_results = {}
                     for node in st.session_state.custom_nodes:
                         target_var = f"{node}_T1"
                         if custom_evidence:
-                            res = st.session_state.custom_2tbn_inference.query(
+                            res = custom_ve_dt.query(
                                 variables=[target_var], evidence=custom_evidence
                             )
                         else:
-                            res = st.session_state.custom_2tbn_inference.query(variables=[target_var])
+                            res = custom_ve_dt.query(variables=[target_var])
                         t1_results[node] = float(res.values[1])
                     engine_label = "Exact Variable Elimination"
                 else:
+                    start_inf = time.perf_counter()
                     t1_results = fast_factored_bk_inference(
                         st.session_state.custom_nodes,
                         st.session_state.custom_edges,
@@ -1729,31 +1765,87 @@ with tab2:
         with st.expander("📐 Mathematical Verification: Asset Hazard Rates & Continuous Equation Breakdown", expanded=False):
             st.markdown(r"""
             **Why breach probabilities vary dynamically across nodes:**  
-            Each asset $i$ has a continuous hazard rate $\lambda_i = \frac{\text{CVSS Exploitability}_i}{10 \cdot \tau_{\text{ref}}} \times 2.5$. Over observation window $\Delta t$, the continuous probability of lateral compromise is:
-            $$P(\text{Compromise}_i \mid \Delta t) = 1 - e^{-\lambda_i \cdot \Delta t}$$
-            When multiple parents are compromised, the infection factors combine via Noisy-OR:
-            $$P(\text{Infection}_i \mid \text{Parents}) = 1 - \prod_{p \in \text{Parents}} \big(1 - P(p) \cdot P_{\text{comp}, i}\big)$$
+            Using the unified hazard model (`compute_hazard_rate` in `src/ttc_cpt_engine.py`), each asset $i$ has a continuous hazard rate:
+            $$\lambda_i = \frac{\min(\text{CVSS Exploitability}_i,\, 3.89)}{3.89 \cdot \tau_{\text{ref}}} \quad (\tau_{\text{ref}} = 3600\text{s})$$
+            Over dwell window $\Delta t$, the continuous probability of lateral compromise is $P(\text{Compromise}_i \mid \Delta t) = 1 - e^{-\lambda_i \cdot \Delta t}$, and multiple parents combine via Noisy-OR:
+            $$P(\text{Compromise}_i \mid \text{Parents}) = 1 - (1 - p_{\text{spon}}) \cdot \prod_{p \in \text{Parents}} \big(1 - P(p) \cdot P_{\text{comp}, i}\big)$$
             """)
             df_hazard_inspect = pd.DataFrame([
                 {
                     "Asset / Node": n,
                     "Security Role": get_node_vulnerability(n)[2],
                     "Assigned CVE Target": get_node_vulnerability(n)[0],
-                    "CVSS Exploitability": f"{get_node_vulnerability(n)[1]:.1f} / 10.0",
+                    "CVSS Exploitability": f"{get_node_vulnerability(n)[1]:.2f} / 3.89",
                     "Hazard Rate (λ)": f"{get_node_vulnerability(n)[3]:.2e} s⁻¹",
-                    f"P(Compromise | Δt={delta_t_custom}s)": f"{(1.0 - np.exp(-get_node_vulnerability(n)[3] * float(delta_t_custom))) * 100:.2f}%"
+                    f"P(Compromise | Δt={delta_t_custom}s)": f"{compute_transition_probability(get_node_vulnerability(n)[3], float(delta_t_custom)) * 100:.2f}%"
                 }
                 for n in st.session_state.custom_nodes
             ])
             st.dataframe(df_hazard_inspect, use_container_width=True, hide_index=True)
 
         with st.expander("📐 Mathematical Transparency: Inspect Generated CPT Matrices", expanded=False):
-            if 'custom_2tbn_model' in st.session_state and st.session_state.custom_2tbn_model:
-                for cpd in st.session_state.custom_2tbn_model.get_cpds():
-                    st.markdown(f"**Node: `{cpd.variable}`** (Evidence: `{cpd.variables[1:]}`)")
-                    st.text(str(cpd))
+            st.markdown(
+                f"**Active Engine:** `{engine_label}` | "
+                f"**Dwell Horizon:** $\\Delta t = {delta_t_custom}\\text{{s}}$ | "
+                r"**Temporal Persistence:** $P(X_{T_1}=1 \mid X_{T_0}=1) = 0.95$"
+            )
+
+            cpt_summary_rows = []
+            for n in st.session_state.custom_nodes:
+                preds = list(G_base.predecessors(n)) if n in G_base else []
+                num_p = len(preds)
+                lam_n = get_node_vulnerability(n)[3]
+                p_comp_n = compute_transition_probability(lam_n, float(delta_t_custom))
+                p_spon_n = 0.005 if num_p > 0 else 0.02
+                p_1par = 1.0 - (1.0 - p_spon_n) * (1.0 - p_comp_n) if num_p > 0 else p_spon_n
+                p_all = 1.0 - (1.0 - p_spon_n) * ((1.0 - p_comp_n) ** num_p) if num_p > 0 else p_spon_n
+                cpt_summary_rows.append({
+                    "Node": n,
+                    "Parents (In-Edges)": ", ".join(preds) if preds else "None (Root)",
+                    f"Lateral P_comp ({delta_t_custom}s)": round(p_comp_n, 4),
+                    "Leak P_spon": p_spon_n,
+                    "Persist P(T1=1 | T0=1)": 0.95,
+                    "P(T1=1 | T0=0, 1 Parent)": round(p_1par, 4),
+                    "P(T1=1 | T0=0, All Parents)": round(p_all, 4),
+                })
+
+            st.markdown("##### 📊 Per-Node Noisy-OR & Transition Summary")
+            st.dataframe(pd.DataFrame(cpt_summary_rows), use_container_width=True, hide_index=True)
+
+            st.markdown("##### 🔍 Per-Node Transition & Noisy-OR CPT Truth Tables")
+            ordered_inspect_nodes = [n for n, _ in sorted_results]
+            if len(ordered_inspect_nodes) <= 6:
+                nodes_to_render = ordered_inspect_nodes
             else:
-                st.info("Continuous Noisy-OR hazard transition matrices: $P(\\text{Compromise} \\mid \\Delta t) = 1 - e^{-\\lambda \\Delta t}$ synthesized dynamically across all topological tiers via Factored Boyen-Koller message passing.")
+                sel_node = st.selectbox(
+                    "Select Node to Inspect Full T0 & T1 CPT Truth Tables:",
+                    ordered_inspect_nodes,
+                    key="cpt_inspect_node_sel"
+                )
+                show_all_cpts = st.checkbox(
+                    f"Show full CPT truth tables for all {len(ordered_inspect_nodes)} nodes",
+                    value=False,
+                    key="chk_show_all_cpts"
+                )
+                nodes_to_render = ordered_inspect_nodes if show_all_cpts else [sel_node]
+
+            for node in nodes_to_render:
+                preds = list(G_base.predecessors(node)) if node in G_base else []
+                lam_n = get_node_vulnerability(node)[3]
+                p_comp_n = compute_transition_probability(lam_n, float(delta_t_custom))
+                df_t0, df_t1, is_compact = build_node_cpt_dataframes(node, preds, p_comp_n)
+
+                parent_label = ", ".join(preds) if preds else "Root (No Parents)"
+                st.markdown(f"**Node: `{node}`** — Parents: `{parent_label}` | $P_{{\\text{{comp}}}}(\\Delta t={delta_t_custom}\\text{{s}}) = {p_comp_n:.4f}$")
+                if is_compact:
+                    st.caption(f"Node has {len(preds)} parents; showing compact Noisy-OR table indexed by active parent count k.")
+                c_t0, c_t1 = st.columns(2)
+                with c_t0:
+                    st.caption(f"Time Slice T0 CPT: P({node}_T0 | Parents_T0)")
+                    st.dataframe(df_t0, use_container_width=True, hide_index=True)
+                with c_t1:
+                    st.caption(f"Time Slice T1 Transition CPT: P({node}_T1 | {node}_T0, Parents_T1)")
+                    st.dataframe(df_t1, use_container_width=True, hide_index=True)
 
 
 # =============================================================================
@@ -1769,16 +1861,9 @@ with tab3:
     )
 
     # Academic & Theoretical Rationale Callout
-    with st.expander("📖 Course 22AIE301 Evaluation Context: Why Prove Boyen-Koller on MITRE ATT&CK?", expanded=True):
+    with st.subheader("Clusters: "):
         st.markdown(r"""
-        * **1. Exponential Complexity of Exact DBN Inference:**  
-          In an exact Dynamic Bayesian Network, belief states grow exponentially with network size: $\mathcal{O}(2^N)$ joint states. As an intrusion unfolds over $T$ time slices, the Junction Tree algorithm suffers from severe RAM saturation and exponential latency, rendering exact inference impractical for high-throughput Security Operations Centers (SOCs).
-        * **2. The Boyen-Koller Contraction Guarantee:**  
-          Boyen & Koller proved that if the joint belief distribution $P(S_t)$ is projected into independent factored marginal clusters $\prod_{c} P(S_t^{(c)})$, **the approximation error does not accumulate over time**. Instead, the stochastic mixing (forgetting property) of the transition matrix contracts error at every time step by a factor $\gamma < 1$.
-        * **3. The Architectural Proof:**  
-          The theorem guarantees bounded error, but **accuracy depends heavily on cluster structure**. Here, we empirically prove that the factored clustering:
           $$\text{Cluster 1: } [\text{InitialAccess}, \text{PrivilegeEscalation}] \quad\Big\Vert\quad \text{Cluster 2: } [\text{LateralMovement}, \text{Exfiltration}]$$
-          preserves the strongest attack kill-chain dependencies with near-zero information loss ($D_{KL} \approx 0.165\text{ bits}$), yielding **exponential speedup** with minimal accuracy degradation.
         """)
 
     # Interactive Simulation Section
